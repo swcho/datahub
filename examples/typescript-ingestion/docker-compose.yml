@@ -1,0 +1,256 @@
+version: '3.9'
+
+# DataHub Local Development Environment
+# This is a simplified setup for learning and development purposes
+# For production deployment, refer to the official DataHub quickstart
+
+networks:
+  datahub_network:
+    name: datahub_network
+
+services:
+  # Zookeeper - Required for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.9.2
+    hostname: zookeeper
+    container_name: datahub-zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: echo srvr | nc zookeeper 2181
+      interval: 5s
+      retries: 3
+      start_period: 10s
+      timeout: 5s
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    networks:
+      - datahub_network
+
+  # Kafka - Message broker
+  broker:
+    image: confluentinc/cp-kafka:7.9.2
+    hostname: broker
+    container_name: datahub-broker
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: false
+      KAFKA_MESSAGE_MAX_BYTES: 5242880
+      KAFKA_MAX_MESSAGE_BYTES: 5242880
+    healthcheck:
+      test: nc -z broker 9092
+      interval: 1s
+      retries: 5
+      start_period: 60s
+      timeout: 5s
+    volumes:
+      - broker-data:/var/lib/kafka/data
+    networks:
+      - datahub_network
+
+  # Schema Registry - For Avro schema management
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.9.2
+    hostname: schema-registry
+    container_name: datahub-schema-registry
+    depends_on:
+      broker:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_SECURITY_PROTOCOL: PLAINTEXT
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: broker:29092
+    healthcheck:
+      test: nc -z schema-registry 8081
+      interval: 1s
+      retries: 3
+      start_period: 60s
+      timeout: 5s
+    networks:
+      - datahub_network
+
+  # Elasticsearch - Search and indexing
+  elasticsearch:
+    image: elasticsearch:7.16.1
+    hostname: elasticsearch
+    container_name: datahub-elasticsearch
+    ports:
+      - "9200:9200"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m -Dlog4j2.formatMsgNoLookups=true
+    healthcheck:
+      test: curl -sS --fail http://elasticsearch:9200/_cluster/health?wait_for_status=yellow&timeout=0s
+      interval: 1s
+      retries: 3
+      start_period: 20s
+      timeout: 5s
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - datahub_network
+
+  # MySQL - Metadata storage
+  mysql:
+    image: mysql:8.2
+    hostname: mysql
+    container_name: datahub-mysql
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_bin --default-authentication-plugin=mysql_native_password
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_DATABASE: datahub
+      MYSQL_USER: datahub
+      MYSQL_PASSWORD: datahub
+      MYSQL_ROOT_PASSWORD: datahub
+      MYSQL_ROOT_HOST: '%'
+    healthcheck:
+      test: mysqladmin ping -h mysql -u datahub --password=datahub
+      interval: 1s
+      retries: 3
+      start_period: 10s
+      timeout: 5s
+    volumes:
+      - mysql-data:/var/lib/mysql
+    restart: on-failure
+    networks:
+      - datahub_network
+
+  # Neo4j - Graph database (optional but recommended)
+  neo4j:
+    image: neo4j:4.4.9-community
+    hostname: neo4j
+    container_name: datahub-neo4j
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/datahub
+      NEO4J_dbms_default__database: graph.db
+      NEO4J_dbms_allow__upgrade: 'true'
+      NEO4JLABS_PLUGINS: '["apoc"]'
+    healthcheck:
+      test: wget http://neo4j:7474
+      interval: 1s
+      retries: 5
+      start_period: 5s
+      timeout: 5s
+    volumes:
+      - neo4j-data:/data
+    networks:
+      - datahub_network
+
+  # DataHub GMS (Generalized Metadata Service) - Backend API
+  datahub-gms:
+    image: acryldata/datahub-gms:head
+    hostname: datahub-gms
+    container_name: datahub-gms
+    depends_on:
+      mysql:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      # Server type
+      - DATAHUB_SERVER_TYPE=quickstart
+      - DATAHUB_TELEMETRY_ENABLED=true
+
+      # MySQL configuration
+      - EBEAN_DATASOURCE_DRIVER=com.mysql.jdbc.Driver
+      - EBEAN_DATASOURCE_HOST=mysql:3306
+      - EBEAN_DATASOURCE_URL=jdbc:mysql://mysql:3306/datahub?verifyServerCertificate=false&useSSL=true&useUnicode=yes&characterEncoding=UTF-8&enabledTLSProtocols=TLSv1.2
+      - EBEAN_DATASOURCE_USERNAME=datahub
+      - EBEAN_DATASOURCE_PASSWORD=datahub
+
+      # Elasticsearch configuration
+      - ELASTICSEARCH_HOST=elasticsearch
+      - ELASTICSEARCH_PORT=9200
+      - ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX=true
+      - ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX=true
+
+      # Kafka configuration
+      - KAFKA_BOOTSTRAP_SERVER=broker:29092
+      - KAFKA_SCHEMAREGISTRY_URL=http://schema-registry:8081
+
+      # Neo4j configuration
+      - NEO4J_HOST=http://neo4j:7474
+      - NEO4J_URI=bolt://neo4j
+      - NEO4J_USERNAME=neo4j
+      - NEO4J_PASSWORD=datahub
+      - GRAPH_SERVICE_IMPL=elasticsearch
+
+      # Other settings
+      - ENTITY_REGISTRY_CONFIG_PATH=/datahub/datahub-gms/resources/entity-registry.yml
+      - MAE_CONSUMER_ENABLED=true
+      - MCE_CONSUMER_ENABLED=true
+      - PE_CONSUMER_ENABLED=true
+      - JAVA_OPTS=-Xms1g -Xmx1g
+    healthcheck:
+      test: curl -sS --fail http://datahub-gms:8080/health
+      interval: 1s
+      retries: 3
+      start_period: 90s
+      timeout: 5s
+    networks:
+      - datahub_network
+
+  # DataHub Frontend - React UI
+  datahub-frontend-react:
+    image: acryldata/datahub-frontend-react:head
+    hostname: datahub-frontend-react
+    container_name: datahub-frontend-react
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    ports:
+      - "9002:9002"
+    environment:
+      - DATAHUB_GMS_HOST=datahub-gms
+      - DATAHUB_GMS_PORT=8080
+      - DATAHUB_SECRET=YouKnowNothing
+      - DATAHUB_APP_VERSION=v1.0.0
+      - DATAHUB_PLAY_MEM_BUFFER_SIZE=10MB
+      - KAFKA_BOOTSTRAP_SERVER=broker:29092
+      - DATAHUB_TRACKING_TOPIC=DataHubUsageEvent_v1
+      - ELASTIC_CLIENT_HOST=elasticsearch
+      - ELASTIC_CLIENT_PORT=9200
+      - JAVA_OPTS=-Xms512m -Xmx512m -Dhttp.port=9002 -Dconfig.file=datahub-frontend/conf/application.conf -Djava.security.auth.login.config=datahub-frontend/conf/jaas.conf -Dlogback.configurationFile=datahub-frontend/conf/logback.xml -Dlogback.debug=false -Dpidfile.path=/dev/null
+    networks:
+      - datahub_network
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  broker-data:
+  elasticsearch-data:
+  mysql-data:
+  neo4j-data:
